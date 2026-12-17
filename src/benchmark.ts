@@ -260,30 +260,35 @@ export async function runFullBenchmark(
 
 // ─── Get Scenario Leaderboard ───
 
+// id DESC matches getBenchmarkOverview when several rows share a created_at
+// (datetime('now') is second precision). idx_benchmark_results_scenario_created
+// makes this a single seek instead of reading every historical row.
+export const LATEST_RUN_VERSION_SQL = `SELECT run_version FROM benchmark_results
+       WHERE scenario_id = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`;
+
+export const SCENARIO_LEADERBOARD_SQL = `SELECT br.service_id, s.name as service_name, br.overall_score, br.dimension_scores, br.rank
+       FROM benchmark_results br
+       JOIN services s ON br.service_id = s.id
+       WHERE br.scenario_id = ?1 AND br.run_version = ?2
+       ORDER BY br.rank ASC
+       LIMIT ?3`;
+
 export async function getScenarioLeaderboard(
   db: D1Database,
   scenarioId: string,
   limit: number = 10
 ): Promise<BenchmarkEntry[]> {
-  // Get latest run_version for this scenario
   const latestRun = await db
-    .prepare(
-      `SELECT run_version FROM benchmark_results WHERE scenario_id = ? ORDER BY created_at DESC LIMIT 1`
-    )
+    .prepare(LATEST_RUN_VERSION_SQL)
     .bind(scenarioId)
     .first<{ run_version: string }>();
 
   if (!latestRun) return [];
 
   const rows = await db
-    .prepare(
-      `SELECT br.service_id, s.name as service_name, br.overall_score, br.dimension_scores, br.rank
-       FROM benchmark_results br
-       JOIN services s ON br.service_id = s.id
-       WHERE br.scenario_id = ?1 AND br.run_version = ?2
-       ORDER BY br.rank ASC
-       LIMIT ?3`
-    )
+    .prepare(SCENARIO_LEADERBOARD_SQL)
     .bind(scenarioId, latestRun.run_version, limit)
     .all();
 
@@ -299,6 +304,62 @@ export async function getScenarioLeaderboard(
 }
 
 // ─── Get Benchmark Overview ───
+//
+// D1 bills every row a correlated subquery steps through. The previous
+// statement hid `ORDER BY created_at DESC LIMIT 1` inside
+// `COUNT(DISTINCT service_id)` over benchmark_results, so that lookup ran
+// once per historical row and each lookup scanned the scenario again
+// (~215M rows read to return 10).
+//
+// latest_version is MATERIALIZED (computed once per scenario, not inlined
+// back into the count). When created_at ties, the greatest id wins; that
+// only changes rows that previously had an undefined LIMIT 1 winner.
+
+export const BENCHMARK_OVERVIEW_SQL = `
+WITH latest_version AS MATERIALIZED (
+  SELECT
+    bs.id AS scenario_id,
+    (
+      SELECT br.run_version
+      FROM benchmark_results br
+      WHERE br.scenario_id = bs.id
+      ORDER BY br.created_at DESC, br.id DESC
+      LIMIT 1
+    ) AS run_version
+  FROM benchmark_scenarios bs
+)
+SELECT
+  bs.id AS scenario_id,
+  bs.name AS scenario_name,
+  (
+    SELECT s.name
+    FROM benchmark_results br
+    JOIN services s ON s.id = br.service_id
+    WHERE br.scenario_id = bs.id AND br.rank = 1
+    ORDER BY br.created_at DESC, br.id DESC
+    LIMIT 1
+  ) AS top_tool,
+  (
+    SELECT br.overall_score
+    FROM benchmark_results br
+    WHERE br.scenario_id = bs.id AND br.rank = 1
+    ORDER BY br.created_at DESC, br.id DESC
+    LIMIT 1
+  ) AS top_score,
+  (
+    SELECT COUNT(DISTINCT br.service_id)
+    FROM benchmark_results br
+    WHERE br.scenario_id = lv.scenario_id
+      AND br.run_version = lv.run_version
+  ) AS candidates_count,
+  (
+    SELECT MAX(br.created_at)
+    FROM benchmark_results br
+    WHERE br.scenario_id = bs.id
+  ) AS last_run
+FROM benchmark_scenarios bs
+JOIN latest_version lv ON lv.scenario_id = bs.id
+ORDER BY bs.id`;
 
 export async function getBenchmarkOverview(
   db: D1Database
@@ -311,24 +372,7 @@ export async function getBenchmarkOverview(
   last_run: string;
 }>> {
   const rows = await db
-    .prepare(
-      `SELECT bs.id as scenario_id, bs.name as scenario_name,
-              (SELECT s.name FROM benchmark_results br2
-               JOIN services s ON br2.service_id = s.id
-               WHERE br2.scenario_id = bs.id AND br2.rank = 1
-               ORDER BY br2.created_at DESC LIMIT 1) as top_tool,
-              (SELECT br3.overall_score FROM benchmark_results br3
-               WHERE br3.scenario_id = bs.id AND br3.rank = 1
-               ORDER BY br3.created_at DESC LIMIT 1) as top_score,
-              (SELECT COUNT(DISTINCT br4.service_id) FROM benchmark_results br4
-               WHERE br4.scenario_id = bs.id
-               AND br4.run_version = (SELECT run_version FROM benchmark_results WHERE scenario_id = bs.id ORDER BY created_at DESC LIMIT 1)
-              ) as candidates_count,
-              (SELECT MAX(br5.created_at) FROM benchmark_results br5
-               WHERE br5.scenario_id = bs.id) as last_run
-       FROM benchmark_scenarios bs
-       ORDER BY bs.id`
-    )
+    .prepare(BENCHMARK_OVERVIEW_SQL)
     .all();
 
   return (rows.results ?? [])
@@ -357,19 +401,19 @@ export function matchScenarioFromQuery(need: string): BenchmarkScenario | null {
 
 // ─── Get Benchmark Rank for a Service ───
 
+export const BENCHMARK_RANK_SQL = `SELECT br.rank, br.overall_score, br.scenario_id
+       FROM benchmark_results br
+       WHERE br.service_id = ?1 AND br.scenario_id = ?2
+       ORDER BY br.created_at DESC, br.id DESC
+       LIMIT 1`;
+
 export async function getBenchmarkRankForService(
   db: D1Database,
   serviceId: string,
   scenarioId: string
 ): Promise<{ scenario: string; rank: number; score: number } | null> {
   const row = await db
-    .prepare(
-      `SELECT br.rank, br.overall_score, br.scenario_id
-       FROM benchmark_results br
-       WHERE br.service_id = ?1 AND br.scenario_id = ?2
-       ORDER BY br.created_at DESC
-       LIMIT 1`
-    )
+    .prepare(BENCHMARK_RANK_SQL)
     .bind(serviceId, scenarioId)
     .first<{ rank: number; overall_score: number; scenario_id: string }>();
 

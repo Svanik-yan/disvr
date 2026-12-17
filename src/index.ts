@@ -15,6 +15,7 @@ import { runVersionChecks, getVersionHistory, getRecentBreakingChanges } from ".
 import { recordDiscovery, recordReport, aggregateProfiles, getAgentProfile, personalizeRanking, getFailedTools, cleanupInactiveProfiles } from "./agent-profile.js";
 import { getFailoverAdvice } from "./failover.js";
 import { DEFAULT_SCENARIOS } from "./benchmark-scenarios.js";
+import { invalidateBenchmarkReadCaches, serveCachedBenchmarkJson } from "./benchmark-cache.js";
 import { enrichServices } from "./enrich.js";
 import { runSignalAggregation } from "./signals.js";
 import { getAllServices } from "./db.js";
@@ -986,30 +987,46 @@ app.get("/api/breaking-changes", async (c) => {
 
 // ─── Benchmark API ───
 
-app.get("/api/benchmark", async (c) => {
-  const overview = await getBenchmarkOverview(c.env.DB);
-  return c.json({ success: true, data: overview });
+app.get("/api/benchmark", (c) => {
+  return serveCachedBenchmarkJson(
+    c.req.url,
+    async () => {
+      const overview = await getBenchmarkOverview(c.env.DB);
+      return { success: true, data: overview };
+    },
+    (promise) => c.executionCtx.waitUntil(promise),
+  );
 });
 
-app.get("/api/benchmark/scenarios", async (c) => {
-  return c.json({
-    success: true,
-    data: DEFAULT_SCENARIOS.map((s) => ({
-      id: s.id,
-      name: s.name,
-      description: s.description,
-      category_match: s.category_match,
-      tags_match: s.tags_match,
-      eval_weights: s.eval_weights,
-    })),
-  });
+app.get("/api/benchmark/scenarios", (c) => {
+  return serveCachedBenchmarkJson(
+    c.req.url,
+    async () => ({
+      success: true,
+      data: DEFAULT_SCENARIOS.map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        category_match: s.category_match,
+        tags_match: s.tags_match,
+        eval_weights: s.eval_weights,
+      })),
+    }),
+    (promise) => c.executionCtx.waitUntil(promise),
+  );
 });
 
-app.get("/api/benchmark/:scenarioId", async (c) => {
+app.get("/api/benchmark/:scenarioId", (c) => {
   const scenarioId = c.req.param("scenarioId");
   const limit = Math.min(50, Math.max(1, parseInt(c.req.query("limit") || "20") || 20));
-  const entries = await getScenarioLeaderboard(c.env.DB, scenarioId, limit);
-  return c.json({ success: true, data: entries });
+  return serveCachedBenchmarkJson(
+    c.req.url,
+    async () => {
+      const entries = await getScenarioLeaderboard(c.env.DB, scenarioId, limit);
+      return { success: true, data: entries };
+    },
+    (promise) => c.executionCtx.waitUntil(promise),
+  );
 });
 
 // Admin auth middleware — requires ADMIN_KEY env var
@@ -1146,6 +1163,10 @@ app.post("/admin/extract-cost", async (c) => {
 app.post("/admin/benchmark", async (c) => {
   await seedScenarios(c.env.DB);
   const result = await runFullBenchmark(c.env.DB);
+  const origin = new URL(c.req.url).origin;
+  c.executionCtx.waitUntil(
+    invalidateBenchmarkReadCaches(origin).catch((err) => console.error("Benchmark cache purge failed:", err)),
+  );
   return c.json({ success: true, data: result });
 });
 
@@ -1242,7 +1263,10 @@ const worker = {
         if (hour === 0) {
           await seedScenarios(env.DB).catch((err) => console.error("Benchmark seed failed:", err));
           await runFullBenchmark(env.DB)
-            .then((r) => console.log(`Benchmark: ${r.scenarios_run} scenarios, ${r.total_entries} entries`))
+            .then(async (r) => {
+              console.log(`Benchmark: ${r.scenarios_run} scenarios, ${r.total_entries} entries`);
+              await invalidateBenchmarkReadCaches().catch((err) => console.error("Benchmark cache purge failed:", err));
+            })
             .catch((err) => console.error("Benchmark run failed:", err));
           await cleanupOldErrors(env.DB, 60).catch((err) => console.error("Error cleanup failed:", err));
           await cleanupInactiveProfiles(env.DB, 90).catch((err) => console.error("Profile cleanup failed:", err));
