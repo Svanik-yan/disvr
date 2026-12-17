@@ -289,6 +289,14 @@ CREATE TABLE IF NOT EXISTS benchmark_results (
 
 CREATE INDEX IF NOT EXISTS idx_benchmark_scenario ON benchmark_results(scenario_id, rank);
 CREATE INDEX IF NOT EXISTS idx_benchmark_service ON benchmark_results(service_id);
+CREATE INDEX IF NOT EXISTS idx_benchmark_results_scenario_created
+  ON benchmark_results(scenario_id, created_at DESC, id DESC, run_version);
+CREATE INDEX IF NOT EXISTS idx_benchmark_results_scenario_rank_created
+  ON benchmark_results(scenario_id, rank, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_benchmark_results_scenario_version
+  ON benchmark_results(scenario_id, run_version, rank, service_id);
+CREATE INDEX IF NOT EXISTS idx_benchmark_results_service_scenario_created
+  ON benchmark_results(service_id, scenario_id, created_at DESC, id DESC);
 
 -- ─── Agent Profiles ───
 
